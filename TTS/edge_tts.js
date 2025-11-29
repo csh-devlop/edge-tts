@@ -30,7 +30,7 @@ class EdgeTTS {
         this.rate = rate || 'default';
         this.volume = volume || 'default';
         this.outputFormat = 'audio-24khz-48kbitrate-mono-mp3';
-        this.timeout = 10000; // 10秒超时
+        this.timeout = 60000; // 60秒超时以等待 turn.end
     }
 
     /**
@@ -58,6 +58,8 @@ class EdgeTTS {
                 'Upgrade': 'websocket',
                 'Sec-WebSocket-Version': '13',
                 'Sec-WebSocket-Key': keyBytes.toString('base64'),
+                'Sec-WebSocket-Extensions': 'permessage-deflate; client_max_window_bits',
+                'Referer': 'https://www.bing.com/',
                 'Host': 'speech.platform.bing.com'
             }
         });
@@ -91,13 +93,15 @@ class EdgeTTS {
 
             const requestId = uuidv4();
 
-            // 发送配置消息
-            const configMsg = `Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"true"},"outputFormat":"${this.outputFormat}"}}}}}`;
+            // 发送配置消息（带 X-Timestamp）
+            const timestampConfig = new Date().toISOString();
+            const configMsg = `Content-Type:application/json; charset=utf-8\r\nX-RequestId:${requestId}\r\nX-Timestamp:${timestampConfig}\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"outputFormat":"${this.outputFormat}"}}}}`;
             console.log(`[EdgeTTS-JS] >>> speech.config:\n\n${configMsg}`);
             ws.send(configMsg);
 
             // 发送 SSML 消息
-            const ssml = `X-RequestId:${requestId}\r\nContent-Type:application/ssml+xml\r\nPath:ssml\r\n\r\n<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="${this.lang}"><voice name="${this.voice}"><prosody rate="${this.rate}" pitch="default" volume="${this.volume}">${text}</prosody></voice></speak>`;
+            const timestampSsml = new Date().toISOString();
+            const ssml = `X-RequestId:${requestId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${timestampSsml}\r\nPath:ssml\r\n\r\n<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xmlns:mstts="http://www.w3.org/2001/mstts" xml:lang="${this.lang}"><voice name="${this.voice}">${text}</voice></speak>`;
             console.log(`[EdgeTTS-JS] >>> ssml:\n\n${ssml}`);
             ws.send(ssml);
             
