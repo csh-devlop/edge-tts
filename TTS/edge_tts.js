@@ -1,0 +1,174 @@
+const WebSocket = require('ws');
+const crypto = require('crypto');
+const { v4: uuidv4, parse: uuidParse } = require('uuid');
+const fs = require('fs');
+
+const TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
+const CHROMIUM_FULL_VERSION = '130.0.2849.68';
+const WINDOWS_FILE_TIME_EPOCH = 11644473600;
+
+/**
+ * 生成 Sec-MS-GEC token
+ */
+function generateSecMsGecToken() {
+    const unixSeconds = BigInt(Math.floor(Date.now() / 1000));
+    let ticks = (unixSeconds + BigInt(WINDOWS_FILE_TIME_EPOCH)) * BigInt(10_000_000);
+    const interval = BigInt(3_000_000_000);
+    ticks -= ticks % interval;
+    const strToHash = `${ticks}${TRUSTED_CLIENT_TOKEN}`;
+
+    const hash = crypto.createHash('sha256');
+    hash.update(strToHash);
+    return hash.digest('hex').toUpperCase();
+}
+
+
+class EdgeTTS {
+    constructor(voice, rate, volume) {
+        this.voice = voice || 'zh-CN-XiaoyiNeural';
+        this.lang = 'zh-CN';
+        this.rate = rate || 'default';
+        this.volume = volume || 'default';
+        this.outputFormat = 'audio-24khz-48kbitrate-mono-mp3';
+        this.timeout = 10000; // 10秒超时
+    }
+
+    /**
+     * 连接到 WebSocket
+     */
+    async connectWebSocket() {
+        const secMsGec = generateSecMsGecToken();
+        const url = `wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=${TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC=${secMsGec}&Sec-MS-GEC-Version=1-${CHROMIUM_FULL_VERSION}`;
+        console.log('[EdgeTTS-JS] >>> request:\n');
+        console.log(url);
+        
+        const keyBytes = Buffer.from(uuidParse(uuidv4()));
+
+        const ws = new WebSocket(url, {
+            perMessageDeflate: false,
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0',
+                'Origin': 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
+                'Pragma': 'no-cache',
+                'Cache-Control': 'no-cache',
+                'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+                'Accept-Encoding': 'gzip, deflate, br',
+                'Accept': '*/*',
+                'Connection': 'Upgrade',
+                'Upgrade': 'websocket',
+                'Sec-WebSocket-Version': '13',
+                'Sec-WebSocket-Key': keyBytes.toString('base64'),
+                'Host': 'speech.platform.bing.com'
+            }
+        });
+
+        return new Promise((resolve, reject) => {
+            ws.on('open', () => resolve(ws));
+            ws.on('upgrade', (res) => {
+                console.log('[EdgeTTS-JS] <<< upgrade headers:');
+                console.log(res.headers);
+            });
+            ws.on('error', reject);
+        });
+    }
+
+    /**
+     * 文本转语音
+     * @param {string} text - 要转换的文本
+     * @param {string} outputPath - 输出文件路径
+     * @returns {Promise<void>}
+     */
+    async ttsPromise(text, outputPath) {
+        const ws = await this.connectWebSocket();
+        const fileStream = fs.createWriteStream(outputPath);
+
+        return new Promise((resolve, reject) => {
+            let timeoutId = setTimeout(() => {
+                ws.close();
+                fileStream.end();
+                reject(new Error('Operation timed out'));
+            }, this.timeout);
+
+            const requestId = uuidv4();
+
+            // 发送配置消息
+            const configMsg = `Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"true"},"outputFormat":"${this.outputFormat}"}}}}}`;
+            console.log(`[EdgeTTS-JS] >>> speech.config:\n\n${configMsg}`);
+            ws.send(configMsg);
+
+            // 发送 SSML 消息
+            const ssml = `X-RequestId:${requestId}\r\nContent-Type:application/ssml+xml\r\nPath:ssml\r\n\r\n<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="${this.lang}"><voice name="${this.voice}"><prosody rate="${this.rate}" pitch="default" volume="${this.volume}">${text}</prosody></voice></speak>`;
+            console.log(`[EdgeTTS-JS] >>> ssml:\n\n${ssml}`);
+            ws.send(ssml);
+            
+
+            // 处理响应
+            ws.on('message', (data, isBinary) => {
+                if (!isBinary && typeof data === 'string') {
+                    console.log('[EdgeTTS-JS] <<< text:\n');
+                    console.log(data);
+                    if (data.includes('Path:turn.end')) {
+                        clearTimeout(timeoutId);
+                        ws.close();
+                        fileStream.end();
+                        resolve();
+                    }
+                    return;
+                }
+
+                const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
+                const headerMarker = Buffer.from('Path:audio\r\n');
+                    const audioIndex = buffer.indexOf(headerMarker);
+
+                    if (audioIndex !== -1) {
+                        const audioData = buffer.slice(audioIndex + headerMarker.length);
+                        if (audioData.length) {
+                            fileStream.write(audioData);
+                            console.log(`[EdgeTTS-JS] <<< binary (${audioData.length} bytes) header contains Path:audio`);
+                        }
+                    }
+            });
+
+            ws.on('error', (error) => {
+                clearTimeout(timeoutId);
+                fileStream.end();
+                reject(error);
+            });
+
+            ws.on('close', (code, reason) => {
+                const reasonStr = reason instanceof Buffer ? reason.toString('utf8') : reason;
+                if (code !== 1000) {
+                    console.warn(`WebSocket closed unexpectedly: ${code} ${reasonStr}`);
+                } else {
+                    console.log(`WebSocket closed: ${code} ${reasonStr}`);
+                }
+                clearTimeout(timeoutId);
+                fileStream.end();
+            });
+        });
+    }
+}
+
+/**
+ * 运行 Edge TTS
+ * @param {string} text - 要转换的文本
+ * @param {string} outputFile - 输出文件路径
+ * @param {string} voice - 语音名称
+ * @param {string} rate - 语速
+ * @param {string} volume - 音量
+ * @returns {Promise<string>}
+ */
+async function runEdgeTTS(text, outputFile, voice, rate, volume) {
+    try {
+        const tts = new EdgeTTS(voice, rate, volume);
+        await tts.ttsPromise(text, outputFile);
+        return 'TTS completed successfully';
+    } catch (error) {
+        throw new Error(`TTS failed: ${error.message}`);
+    }
+}
+
+module.exports = {
+    EdgeTTS,
+    runEdgeTTS
+};

@@ -1,0 +1,21 @@
+{
+  "name": "coqui-tts",
+  "version": "1.0.0",
+  "description": "Edge TTS implementation for Node.js",
+  "main": "TTS/edge_tts.js",
+  "scripts": {
+    "test": "node test.js"
+  },
+  "keywords": [
+    "tts",
+    "edge-tts",
+    "text-to-speech"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "ws": "^8.14.2",
+    "uuid": "^9.0.1"
+  }
+}
+
