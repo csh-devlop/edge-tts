@@ -31,6 +31,7 @@ class EdgeTTS {
         this.volume = volume || 'default';
         this.outputFormat = 'audio-24khz-48kbitrate-mono-mp3';
         this.timeout = 60000; // 60秒超时以等待 turn.end
+        this.idleCompleteMs = 2000;
     }
 
     /**
@@ -85,58 +86,83 @@ class EdgeTTS {
         const fileStream = fs.createWriteStream(outputPath);
 
         return new Promise((resolve, reject) => {
-            let timeoutId = setTimeout(() => {
-                ws.close();
+            let receivedAudio = false;
+            let settled = false;
+            let inactivityTimer;
+            const finalizeSuccess = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timeoutId);
+                if (inactivityTimer) clearTimeout(inactivityTimer);
+                try { ws.close(); } catch {}
                 fileStream.end();
-                reject(new Error('Operation timed out'));
+                resolve();
+            };
+            const finalizeFailure = (err) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timeoutId);
+                if (inactivityTimer) clearTimeout(inactivityTimer);
+                try { ws.close(); } catch {}
+                fileStream.end();
+                reject(err);
+            };
+            const scheduleIdleComplete = () => {
+                if (inactivityTimer) clearTimeout(inactivityTimer);
+                inactivityTimer = setTimeout(() => {
+                    if (receivedAudio && !settled) finalizeSuccess();
+                }, this.idleCompleteMs);
+            };
+            let timeoutId = setTimeout(() => {
+                finalizeFailure(new Error('Operation timed out'));
             }, this.timeout);
 
             const requestId = uuidv4();
 
-            // 发送配置消息（带 X-Timestamp）
             const timestampConfig = new Date().toISOString();
             const configMsg = `Content-Type:application/json; charset=utf-8\r\nX-RequestId:${requestId}\r\nX-Timestamp:${timestampConfig}\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"outputFormat":"${this.outputFormat}"}}}}`;
             console.log(`[EdgeTTS-JS] >>> speech.config:\n\n${configMsg}`);
             ws.send(configMsg);
 
-            // 发送 SSML 消息
             const timestampSsml = new Date().toISOString();
             const ssml = `X-RequestId:${requestId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${timestampSsml}\r\nPath:ssml\r\n\r\n<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xmlns:mstts="http://www.w3.org/2001/mstts" xml:lang="${this.lang}"><voice name="${this.voice}">${text}</voice></speak>`;
             console.log(`[EdgeTTS-JS] >>> ssml:\n\n${ssml}`);
             ws.send(ssml);
             
 
-            // 处理响应
             ws.on('message', (data, isBinary) => {
                 if (!isBinary && typeof data === 'string') {
                     console.log('[EdgeTTS-JS] <<< text:\n');
                     console.log(data);
                     if (data.includes('Path:turn.end')) {
-                        clearTimeout(timeoutId);
-                        ws.close();
-                        fileStream.end();
-                        resolve();
+                        finalizeSuccess();
                     }
                     return;
                 }
 
                 const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
                 const headerMarker = Buffer.from('Path:audio\r\n');
-                    const audioIndex = buffer.indexOf(headerMarker);
-
-                    if (audioIndex !== -1) {
-                        const audioData = buffer.slice(audioIndex + headerMarker.length);
-                        if (audioData.length) {
-                            fileStream.write(audioData);
-                            console.log(`[EdgeTTS-JS] <<< binary (${audioData.length} bytes) header contains Path:audio`);
-                        }
+                const audioIndex = buffer.indexOf(headerMarker);
+                if (audioIndex !== -1) {
+                    const delimiter = Buffer.from('\r\n\r\n');
+                    const headerEnd = buffer.indexOf(delimiter, audioIndex + headerMarker.length);
+                    const audioData = headerEnd !== -1 ? buffer.slice(headerEnd + delimiter.length) : buffer.slice(audioIndex + headerMarker.length);
+                    if (audioData.length) {
+                        receivedAudio = true;
+                        fileStream.write(audioData);
+                        console.log(`[EdgeTTS-JS] <<< binary (${audioData.length} bytes) header contains Path:audio`);
+                        scheduleIdleComplete();
                     }
+                }
             });
 
             ws.on('error', (error) => {
-                clearTimeout(timeoutId);
-                fileStream.end();
-                reject(error);
+                if (receivedAudio) {
+                    console.warn(`WebSocket error after receiving audio: ${error.message}`);
+                    finalizeSuccess();
+                } else {
+                    finalizeFailure(error);
+                }
             });
 
             ws.on('close', (code, reason) => {
@@ -146,8 +172,11 @@ class EdgeTTS {
                 } else {
                     console.log(`WebSocket closed: ${code} ${reasonStr}`);
                 }
-                clearTimeout(timeoutId);
-                fileStream.end();
+                if (receivedAudio) {
+                    finalizeSuccess();
+                } else if (!settled) {
+                    finalizeFailure(new Error(`WebSocket closed: ${code} ${reasonStr || ''}`));
+                }
             });
         });
     }
